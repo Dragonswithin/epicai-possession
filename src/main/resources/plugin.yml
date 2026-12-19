@@ -1,0 +1,22 @@
+# Paper plugin descriptor for EpicAI Possession: lets a permitted player take direct control of
+# an EpicAI-Core actor through Core's public API only, so it hard-depends on Core's plugin,
+# EpicAI-Core: `depend` must match Core's Paper plugin name exactly or this plugin does not load.
+name: EpicAI-Possession
+version: ${version}
+main: ai.epic.possession.paper.EpicAiPossessionPlugin
+api-version: "26.3"
+description: Lets a permitted player possess and directly control an EpicAI-Core actor.
+authors: [EpicAI]
+depend: [EpicAI-Core]
+commands:
+  possess:
+    description: Watch or control an EpicAI-Core actor, release it, or show possession status.
+    usage: /possess [watch] [id] | /possess release | /possess status
+    permission: epicaipossession.possess
+permissions:
+  epicaipossession.possess:
+    description: Allows possessing and directly controlling any EpicAI-Core actor.
+    default: op
+  epicaipossession.possess.world:
+    description: Lets a possession's keys change the world through the actor (breaking, placing, using blocks).
+    default: op
