@@ -14,6 +14,8 @@ import ai.epic.core.api.possession.PossessionMode;
 import ai.epic.core.api.possession.PossessionRequest;
 import ai.epic.core.api.possession.PossessionState;
 import ai.epic.core.api.possession.PossessionStatus;
+import java.time.Instant;
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -22,8 +24,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Proves what {@code /possess} asks Core for and answers through {@link PossessCommands}:
- * status, watching and controlling, refusals, a possess while already possessing, release and
- * nearby-actor suggestions.
+ * status, watching and controlling, refusals and what {@link PossessionHistory} keeps of them, a
+ * possess while already possessing, release and nearby-actor suggestions.
  */
 final class PossessCommandsTest {
     private static final WorldPosition ORIGIN = FakeCore.at(FakeCore.OVERWORLD, 0.0, 0.0);
@@ -31,7 +33,12 @@ final class PossessCommandsTest {
     private static final CommandCaller PLAYER = CommandCaller.player(PLAYER_ID, ORIGIN, false);
 
     private static PossessCommands commands(final FakeCore core) {
-        return new PossessCommands(core.api(), new PossessionClient(core.possession));
+        return commands(core, new PossessionHistory(core.possession, InstantSource.fixed(Instant.EPOCH)));
+    }
+
+    private static PossessCommands commands(final FakeCore core, final PossessionHistory history) {
+        final PossessionClient client = new PossessionClient(core.possession);
+        return new PossessCommands(core.api(), client, new PossessionOverview(core.api(), client, history), history);
     }
 
     @Test
@@ -221,6 +228,54 @@ final class PossessCommandsTest {
     }
 
     @Test
+    void everyRefusedPossessionIsLeftWithTheHistory() {
+        final FakeCore core = new FakeCore();
+        final PossessionHistory history = new PossessionHistory(core.possession, InstantSource.fixed(Instant.EPOCH));
+        final PossessCommands commands = commands(core, history);
+        final ActorId actorId = core.addActor(Optional.of(ORIGIN));
+        final UUID cod = UUID.randomUUID();
+        for (final String code : List.of("player_dead", "possession_blocked", "mob_ridden")) {
+            core.possession.beginResults.add(FakePossession.refusal(ApiOutcome.CONFLICT, code));
+        }
+        commands.execute(PLAYER, List.of("watch"));
+        commands.execute(PLAYER, List.of("watch", actorId.toString()));
+        commands.execute(PLAYER, List.of(cod.toString()));
+        core.possession.possessingMob(PLAYER_ID, cod, "minecraft:cod", PossessionMode.CONTROL);
+        final String already = commands.execute(PLAYER, List.of()).getFirst();
+        assertEquals(List.of(
+            refusal(PossessionMode.CONTROL, Optional.empty(), "player_already_possessing", already),
+            refusal(PossessionMode.CONTROL, Optional.of(cod), "mob_ridden", "scripted refusal"),
+            refusal(PossessionMode.OBSERVE, Optional.of(actorId.value()), "possession_blocked", "scripted refusal"),
+            refusal(PossessionMode.OBSERVE, Optional.empty(), "player_dead", "scripted refusal")
+        ), history.refusals(PLAYER_ID));
+    }
+
+    private static PossessionHistory.Refusal refusal(
+        final PossessionMode mode,
+        final Optional<UUID> target,
+        final String code,
+        final String message
+    ) {
+        return new PossessionHistory.Refusal(
+            Instant.EPOCH, PLAYER_ID, PossessionHistory.Step.COMMAND, mode, target, code, Optional.of(message)
+        );
+    }
+
+    @Test
+    void whatWasAcceptedOrMistypedIsNoRefusal() {
+        final FakeCore core = new FakeCore();
+        final PossessionHistory history = new PossessionHistory(core.possession, InstantSource.fixed(Instant.EPOCH));
+        final PossessCommands commands = commands(core, history);
+        for (final List<String> arguments : List.of(
+            List.<String>of(), List.of("watch", UUID.randomUUID().toString()), List.of("status"), List.of("bob"),
+            List.of("a", "b"), List.of("release")
+        )) {
+            commands.execute(PLAYER, arguments);
+        }
+        assertEquals(List.of(), history.refusals(PLAYER_ID));
+    }
+
+    @Test
     void releaseEndsTheCurrentPossessionOrSaysThereIsNone() {
         final FakeCore core = new FakeCore();
         final PossessCommands commands = commands(core);
@@ -230,7 +285,9 @@ final class PossessCommandsTest {
         );
         assertEquals(List.of("Releasing possession " + current.id().value() + "."), commands.execute(PLAYER, List.of("release")));
         assertEquals(List.of(current.id()), core.possession.ended);
-        core.possession.refuseEnd = Optional.of(FakePossession.refusal(ApiOutcome.UNAUTHORIZED, "not_authorized"));
+        assertEquals(List.of("You are not possessing an actor."), commands.execute(PLAYER, List.of("release")));
+        core.possession.possessing(PLAYER_ID, new ActorId(UUID.randomUUID()), new PluginKey("epicai-core"),
+            PossessionMode.OBSERVE, PossessionState.ACTIVE);
         assertEquals(
             List.of("Release refused: not_authorized (scripted refusal)."),
             commands.execute(PLAYER, List.of("release"))

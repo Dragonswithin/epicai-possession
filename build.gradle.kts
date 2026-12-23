@@ -5,6 +5,10 @@
  * EPIC_AI_CORE_API_JAR environment variable), the exact epicai-core-api jar Core's apiJar task
  * built; scripts/build.sh supplies both, so the plugin pins nothing of its own but Core.
  *
+ * The plugin jar is also a program: its main class, ai.epic.possession.tools.ToolMcp, connects an
+ * AI assistant to the running plugin (README.md, "Connect an assistant"). It runs without Paper
+ * and Core, on the JDK alone.
+ *
  * Two boundary checks run with `check` and `assemble`. verifyEpicAiCoreApiBoundary keeps every
  * Core reference on the public API: sources may name no ai.epic.core package but
  * ai.epic.core.api, the API jar must hold only API classes, and the plugin jar must bundle no
@@ -67,6 +71,7 @@ tasks.test {
 
 tasks.jar {
     from("LICENSE") { into("META-INF") }
+    manifest.attributes("Main-Class" to "ai.epic.possession.tools.ToolMcp")
 }
 
 tasks.processResources {

@@ -4,9 +4,7 @@ import ai.epic.core.api.ApiResult;
 import ai.epic.core.api.EpicAiCoreApi;
 import ai.epic.core.api.WorldPosition;
 import ai.epic.core.api.actor.ActorId;
-import ai.epic.core.api.actor.ActorPage;
 import ai.epic.core.api.actor.ActorSummary;
-import ai.epic.core.api.capability.ActorCapability;
 import ai.epic.core.api.possession.PossessionId;
 import ai.epic.core.api.possession.PossessionMode;
 import ai.epic.core.api.possession.PossessionState;
@@ -17,7 +15,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -33,13 +30,22 @@ import java.util.UUID;
  * <p>Possession is Core's mechanism; this class turns the command into
  * {@link PossessionClient} calls and Core's answers into lines. Core accepts a possession and
  * reports when it starts or ends through events, which {@link PossessionNotices} relays, so a
- * reply here says only that the request went in or why Core refused it. The Paper bootstrap
- * ({@code ai.epic.possession.paper.PossessCommandBridge}) enforces the
- * {@code epicaipossession.possess} permission, turns the sender into a {@link CommandCaller} and
- * sends the returned lines. Server thread only, as Core requires for beginning and ending a
- * possession; the registry reads behind tab completion may run anywhere.</p>
+ * reply here says only that the request went in or why it was refused. What {@code status} prints
+ * comes from {@link PossessionOverview} and {@code release} ends through
+ * {@link PossessionClient#release}, both of which the AI tools use too, and every refused possession
+ * is left with {@link PossessionHistory}, so that it can be explained later. The Paper bootstrap
+ * ({@code ai.epic.possession.paper.PossessCommandBridge}) turns the sender into a
+ * {@link CommandCaller} and sends the returned lines; Paper itself asks for {@link #PERMISSION}
+ * before that. Server thread only, as Core requires for beginning and ending a possession; the
+ * registry reads behind tab completion may run anywhere.</p>
  */
 public final class PossessCommands {
+    /** What a player needs to run {@code /possess}; {@code plugin.yml} declares it for the command. */
+    public static final String PERMISSION = "epicaipossession.possess";
+
+    /** Lets a possession's keys change the world through the actor or mob (Core's {@code allowWorldActions}). */
+    public static final String WORLD_PERMISSION = "epicaipossession.possess.world";
+
     /** The reply to arguments this command does not understand. */
     static final String USAGE = "Usage: /possess [watch] [id] | /possess release | /possess status";
 
@@ -57,16 +63,27 @@ public final class PossessCommands {
 
     private final EpicAiCoreApi core;
     private final PossessionClient client;
+    private final PossessionOverview overview;
+    private final PossessionHistory history;
 
     /**
      * Creates the command over Core's API.
      *
      * @param core the API service Core registered
      * @param client this plugin's use of Core's possession service
+     * @param overview what {@code status} reports
+     * @param history where refusals are left
      */
-    public PossessCommands(final EpicAiCoreApi core, final PossessionClient client) {
+    public PossessCommands(
+        final EpicAiCoreApi core,
+        final PossessionClient client,
+        final PossessionOverview overview,
+        final PossessionHistory history
+    ) {
         this.core = Objects.requireNonNull(core, "core");
         this.client = Objects.requireNonNull(client, "client");
+        this.overview = Objects.requireNonNull(overview, "overview");
+        this.history = Objects.requireNonNull(history, "history");
     }
 
     /**
@@ -92,11 +109,13 @@ public final class PossessCommands {
         if (keyword.equals("release") && arguments.size() == 1) {
             return List.of(this.release(playerId));
         }
+        final PossessionMode mode = watch ? PossessionMode.OBSERVE : PossessionMode.CONTROL;
         final Optional<PossessionStatus> current = this.client.current(playerId);
         if (current.isPresent()) {
-            return List.of(already(current.get()));
+            final String line = already(current.get());
+            this.history.refused(playerId, mode, Optional.empty(), RefusalRule.PLAYER_ALREADY_POSSESSING.code(), line);
+            return List.of(line);
         }
-        final PossessionMode mode = watch ? PossessionMode.OBSERVE : PossessionMode.CONTROL;
         if (arguments.isEmpty() || watch && arguments.size() == 1) {
             return List.of(this.choose(playerId, mode, caller.mayChangeWorld()));
         }
@@ -123,15 +142,15 @@ public final class PossessCommands {
     }
 
     private List<String> status(final CommandCaller caller) {
-        final Set<ActorCapability> platform = this.core.capabilities().platformCapabilities();
+        final PossessionOverview.CoreSide offered = this.overview.core();
         final List<String> lines = new ArrayList<>();
-        lines.add("possession core_api=" + CoreContract.text(this.core.apiVersion())
-            + " player_possession=" + advertised(platform.contains(ActorCapability.PLAYER_POSSESSION))
-            + " player_control=" + advertised(platform.contains(ActorCapability.PLAYER_CONTROL)));
-        caller.playerId().flatMap(this.client::current).ifPresent(current -> lines.add(
+        lines.add("possession core_api=" + CoreContract.text(offered.found())
+            + " player_possession=" + advertised(offered.possessionAdvertised())
+            + " player_control=" + advertised(offered.controlAdvertised()));
+        caller.playerId().flatMap(this.overview::of).map(PossessionOverview.Held::status).ifPresent(current -> lines.add(
             "possession current=" + current.id().value() + " " + describe(current)
-                + " mode=" + current.mode().name().toLowerCase(Locale.ROOT)
-                + " state=" + current.state().name().toLowerCase(Locale.ROOT)
+                + " mode=" + PossessionOverview.word(current.mode())
+                + " state=" + PossessionOverview.word(current.state())
         ));
         return lines;
     }
@@ -140,11 +159,13 @@ public final class PossessCommands {
         final PossessionClient.Begun begun = this.client.choose(playerId, mode, allowWorldActions);
         final ApiResult<PossessionId> result = begun.result();
         if (result.value().isEmpty()) {
+            this.history.refused(playerId, mode, Optional.empty(), result.code(), result.message());
             return refused("Possession", result);
         }
         return "Choosing possession " + result.value().get().value() + " ("
             + (mode == PossessionMode.OBSERVE ? "watching" : "controlling")
-            + "): left-click an actor or mob within 32 blocks; /possess release stops."
+            + "): left-click an actor or mob within " + PossessionClient.CHOOSE_REACH_BLOCKS
+            + " blocks; /possess release stops."
             + (begun.hudDeclined() ? " Core offers no health bar or vitals line yet." : "");
     }
 
@@ -154,35 +175,31 @@ public final class PossessCommands {
         final PossessionMode mode,
         final boolean allowWorldActions
     ) {
-        final UUID id;
-        try {
-            id = UUID.fromString(argument);
-        } catch (final IllegalArgumentException notUuid) {
+        final Optional<PossessTarget> named = PossessTarget.of(this.core.capabilities(), argument);
+        if (named.isEmpty()) {
             return List.of("'" + argument + "' is not an actor or entity id.", USAGE);
         }
-        final boolean actor = this.core.actors().snapshot(new ActorId(id)).value().isPresent();
-        final PossessionClient.Begun begun = actor
-            ? this.client.begin(playerId, new ActorId(id), mode, allowWorldActions)
-            : this.client.beginEntity(playerId, id, mode, allowWorldActions);
+        final PossessTarget target = named.get();
+        final PossessionClient.Begun begun = target.actor()
+            ? this.client.begin(playerId, new ActorId(target.id()), mode, allowWorldActions)
+            : this.client.beginEntity(playerId, target.id(), mode, allowWorldActions);
         final ApiResult<PossessionId> result = begun.result();
         if (result.value().isEmpty()) {
+            this.history.refused(playerId, mode, Optional.of(target.id()), result.code(), result.message());
             return List.of(refused("Possession", result));
         }
         return List.of("Starting possession " + result.value().get().value() + " of "
-            + (actor ? "actor " : "entity ") + id + " ("
+            + (target.actor() ? "actor " : "entity ") + target.id() + " ("
             + (mode == PossessionMode.OBSERVE ? "watching" : "controlling") + ")"
             + (begun.hudDeclined() ? "; Core offers no health bar or vitals line yet." : "."));
     }
 
     private String release(final UUID playerId) {
-        final Optional<PossessionStatus> current = this.client.current(playerId);
-        if (current.isEmpty()) {
-            return "You are not possessing an actor.";
-        }
-        final ApiResult<PossessionStatus> ended = this.client.end(current.get().id());
-        return ended.value().isPresent()
-            ? "Releasing possession " + current.get().id().value() + "."
-            : refused("Release", ended);
+        return this.client.release(playerId)
+            .map(released -> released.result().value().isPresent()
+                ? "Releasing possession " + released.possession().id().value() + "."
+                : refused("Release", released.result()))
+            .orElse("You are not possessing an actor.");
     }
 
     /**
@@ -204,8 +221,8 @@ public final class PossessCommands {
      */
     private static String already(final PossessionStatus status) {
         if (status.state() == PossessionState.CHOOSING) {
-            return "You are already choosing: left-click an actor or mob within 32 blocks, or /possess release"
-                + " to stop.";
+            return "You are already choosing: left-click an actor or mob within " + PossessionClient.CHOOSE_REACH_BLOCKS
+                + " blocks, or /possess release to stop.";
         }
         return "You are already " + (status.mode() == PossessionMode.OBSERVE ? "watching " : "controlling ")
             + status.mob().map(mob -> mob.type()).orElse("actor " + status.actorId())
@@ -231,24 +248,13 @@ public final class PossessCommands {
         }
         final double radiusSquared = SUGGESTION_RADIUS_BLOCKS * SUGGESTION_RADIUS_BLOCKS;
         final List<Candidate> candidates = new ArrayList<>();
-        Optional<ActorId> after = Optional.empty();
-        for (int page = 0; page < MAXIMUM_SCANNED_PAGES; page++) {
-            final Optional<ActorPage> read = this.core.actors().list(after, SCAN_PAGE_SIZE).value();
-            if (read.isEmpty()) {
-                break;
-            }
-            for (final ActorSummary summary : read.get().actors()) {
-                summary.lastPosition()
-                    .filter(position -> position.worldId().equals(origin.worldId()))
-                    .map(origin::distanceSquared)
-                    .filter(distanceSquared -> distanceSquared <= radiusSquared)
-                    .ifPresent(distanceSquared ->
-                        candidates.add(new Candidate(summary.actorId(), distanceSquared)));
-            }
-            after = read.get().nextAfter();
-            if (after.isEmpty()) {
-                break;
-            }
+        final ActorScan scan = ActorScan.of(this.core.actors(), SCAN_PAGE_SIZE, MAXIMUM_SCANNED_PAGES);
+        for (final ActorSummary summary : scan.actors()) {
+            summary.lastPosition()
+                .filter(position -> position.worldId().equals(origin.worldId()))
+                .map(origin::distanceSquared)
+                .filter(distanceSquared -> distanceSquared <= radiusSquared)
+                .ifPresent(distanceSquared -> candidates.add(new Candidate(summary.actorId(), distanceSquared)));
         }
         return candidates.stream()
             .sorted(Comparator.comparingDouble(Candidate::distanceSquared))

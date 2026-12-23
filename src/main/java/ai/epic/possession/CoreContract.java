@@ -9,8 +9,8 @@ import java.util.Optional;
  * This plugin's terms with EpicAI-Core: the API generation it needs and the plugin key it
  * submits every Core request under. The Paper bootstrap
  * ({@code ai.epic.possession.paper.EpicAiPossessionPlugin}) applies {@link #refusal} before it
- * composes the plugin; {@link PossessionClient} and {@link PossessionNotices} submit and
- * subscribe as {@link #PLUGIN_KEY}.
+ * composes the plugin, and subscribes to Core's events as {@link #PLUGIN_KEY};
+ * {@link PossessionClient} submits every request under it.
  *
  * <p>The version rule is Core's own {@link ApiVersion#supports}: the same major generation and at
  * least the required minor version. Stateless and free of
@@ -50,12 +50,12 @@ public final class CoreContract {
     }
 
     /**
-     * Formats a version as {@code major.minor}.
+     * Formats a version as {@code major.minor}, for every line and answer that names one.
      *
      * @param version the version
      * @return its dotted text
      */
-    static String text(final ApiVersion version) {
+    public static String text(final ApiVersion version) {
         return version.major() + "." + version.minor();
     }
 }

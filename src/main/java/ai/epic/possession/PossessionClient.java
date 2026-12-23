@@ -21,14 +21,16 @@ import java.util.function.Function;
  * This plugin's use of Core's possession service ({@code EpicAiCoreApi.possession()}): it
  * begins a possession of a Core actor (API 2.62) or of any entity, a Core actor's body or a
  * vanilla mob (API 2.66), or lets the player choose one with a left-click (API 2.67), with the
- * requested HUD; it reads and ends that player's possession, and ends every possession this
- * plugin started when the plugin stops.
+ * requested HUD. It reads the possession a player is in and releases the player from it
+ * ({@link #release}, for {@code /possess release} and the AI tools alike), and it ends every
+ * possession this plugin started when the plugin stops.
  *
  * <p>Core owns the possession itself (the seat, the hiding, the isolation, saving and restoring
  * the player, and the HUD), so this class keeps no state; every request is submitted as
- * {@link CoreContract#PLUGIN_KEY}. Core answers {@code begin} and {@code end} as accepted and
- * finishes them on its own, reporting through {@code POSSESSION} events that
- * {@link PossessionNotices} relays. Server thread only, as Core requires for both.</p>
+ * {@link CoreContract#PLUGIN_KEY}. Core accepts a {@code begin} and starts the possession later. An
+ * {@code end} returns the player within the call where Core can confirm it, and otherwise leaves
+ * the possession {@code ENDING} until it can. {@code POSSESSION} events report both, and
+ * {@link PossessionNotices} relays them. Server thread only, as Core requires for both.</p>
  */
 public final class PossessionClient {
     /**
@@ -36,6 +38,12 @@ public final class PossessionClient {
      * other vitals in the action bar.
      */
     static final PossessionHud HUD = new PossessionHud(true, true);
+
+    /**
+     * How far a choosing player's left-click reaches from its eyes, in blocks, as Core documents for
+     * {@link PossessionService#choose}. A solid block stops it sooner. Core offers no read of it.
+     */
+    public static final int CHOOSE_REACH_BLOCKS = 32;
 
     /** Core's refusal of a HUD it does not offer yet (before plan item F3). */
     static final String HUD_UNAVAILABLE = "possession_hud_unavailable";
@@ -53,6 +61,15 @@ public final class PossessionClient {
         public Begun {
             Objects.requireNonNull(result, "result");
         }
+    }
+
+    /**
+     * What came of a release.
+     *
+     * @param possession the possession the player was in, as Core reported it before
+     * @param result Core's answer to ending it; one that another plugin started may be refused
+     */
+    public record Released(PossessionStatus possession, ApiResult<PossessionStatus> result) {
     }
 
     /**
@@ -141,12 +158,28 @@ public final class PossessionClient {
     }
 
     /**
-     * Asks Core to end a possession, as this plugin.
+     * A possession by its id, also once it is over, for as long as Core remembers it.
      *
      * @param possessionId the possession
-     * @return Core's answer; a possession another plugin started may be refused
+     * @return its status, or empty when Core does not know it
      */
-    public ApiResult<PossessionStatus> end(final PossessionId possessionId) {
+    public Optional<PossessionStatus> status(final PossessionId possessionId) {
+        return this.possession.status(possessionId).value();
+    }
+
+    /**
+     * Releases a player from what they possess, watch or choose now, whoever started it. Core puts the
+     * player back.
+     *
+     * @param playerId the player
+     * @return what came of it, or empty when the player is in no possession, so that Core was asked for
+     *     nothing
+     */
+    public Optional<Released> release(final UUID playerId) {
+        return this.current(playerId).map(status -> new Released(status, this.end(status.id())));
+    }
+
+    private ApiResult<PossessionStatus> end(final PossessionId possessionId) {
         return this.possession.end(CoreContract.PLUGIN_KEY, possessionId);
     }
 
